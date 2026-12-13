@@ -64,6 +64,10 @@ It executes the task's Verify command and ticks the box only when the command
 exits 0. Never mark `[x]` by hand — a box the engine didn't tick is a claim,
 not a fact.
 
+If the engine reports **SUSPICIOUS**, the task list was frozen (`--freeze`) and
+the task's Verify command or a locked test changed: stop and show the user what
+changed. Never re-lock it yourself with `--accept-change` — that is the user's call.
+
 - **PASS** → report it, and stop (default mode). If the user asked to
   `continue`, move to the next task and repeat from Step 1.
 - **FAIL** → diagnose from the command's real output, apply the **minimal**

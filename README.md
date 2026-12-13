@@ -53,6 +53,41 @@ several do. It prompts before each command unless you pass `--yes`.
 > directory from a repo you don't trust can run anything your shell can — read
 > a plan before verifying it, the same as any script.
 
+### Frozen proof and repeated proof
+
+A green box only means something if the proof behind it is the one you
+approved. Once a plan or task list is agreed, freeze it:
+
+```bash
+npx ai-workflow-kit verify <slug> --freeze          # lock every step's Verify command + its contract files
+npx ai-workflow-kit verify <slug> --accept-change   # re-lock what changed, after you reviewed it
+npx ai-workflow-kit verify <slug> --repeat 3        # tick only if the proof passes 3 times out of 3
+```
+
+`--freeze` writes `specs/<slug>/verify.lock.json`: each step's command text and
+the sha256 of every contract file it relies on — never file contents. Commit it,
+so the PR shows when the contract moved. A step's contract files are the tokens
+of its Verify command that are files in the repo, plus an optional line under
+the step:
+
+```markdown
+- [ ] TASK-12 — 🔴 **Test: vote toggle**
+      Verify: `npm test -- votes`
+      Contract tests: `tests/votes/*.test.ts`
+```
+
+From then on, in every mode (`--all`, `--recheck`, `--final`), a step whose
+command or locked file changed is reported as **SUSPICIOUS**, with what changed,
+and is neither run nor ticked. That is the point: an agent that weakens the test
+it is supposed to pass does not get a green box. The cost is that a legitimate
+test refactor also stays suspicious until you run `--accept-change`. Files that
+appear after the freeze (the test a 🔴 task writes) are locked when their step is
+ticked. Without a lock file, `verify` behaves exactly as before.
+
+`--repeat N` (1–10) runs each step's proof N times and reports `PASS (N/N)`,
+`FLAKY (k/N)` or `FAIL (0/N)`; only `N/N` ticks the box. With `--final` it applies
+to the steps, not to the global checks.
+
 ### Running an SDD feature
 
 The same engine drives Spec-Driven Development. When a spec tool (such as
@@ -135,7 +170,7 @@ ai-workflow-kit/
 ├── .out-of-scope/                  # Features declined on design grounds, with reasoning
 ├── bin/
 │   ├── cli.js                      # The npx installer + `verify` / `risk` dispatch
-│   ├── plan-verify.js              # The verify engine — plan.md + tasks.md, --recheck, --final
+│   ├── plan-verify.js              # The verify engine — plan.md + tasks.md, --recheck, --final, --freeze, --repeat
 │   └── risk.js                     # The churn / fix-history risk signal behind `risk`
 ├── src/
 │   └── skills/                     # Hand-written skill sources — the three distributions are generated from here

@@ -53,6 +53,42 @@ varios. Pregunta antes de cada comando salvo que pases `--yes`.
 > un repo en el que no confías puede ejecutar cualquier cosa que ejecute tu
 > shell — lee un plan antes de verificarlo, como cualquier script.
 
+### Prueba congelada y prueba repetida
+
+Una casilla en verde solo significa algo si la prueba que hay detrás es la que
+aprobaste. Cuando el plan o la lista de tareas está acordada, congélala:
+
+```bash
+npx ai-workflow-kit verify <slug> --freeze          # congela el comando Verify de cada paso + sus ficheros de contrato
+npx ai-workflow-kit verify <slug> --accept-change   # vuelve a congelar lo que cambió, después de revisarlo
+npx ai-workflow-kit verify <slug> --repeat 3        # marca solo si la prueba pasa 3 de 3 veces
+```
+
+`--freeze` escribe `specs/<slug>/verify.lock.json`: el texto del comando de cada
+paso y el sha256 de cada fichero de contrato del que depende, nunca su
+contenido. Haz commit, para que el PR muestre cuándo se movió el contrato. Los
+ficheros de contrato de un paso son las palabras de su comando Verify que son
+ficheros del repo, más una línea opcional bajo el paso:
+
+```markdown
+- [ ] TASK-12 — 🔴 **Test: vote toggle**
+      Verify: `npm test -- votes`
+      Contract tests: `tests/votes/*.test.ts`
+```
+
+A partir de ahí, en todos los modos (`--all`, `--recheck`, `--final`), un paso
+cuyo comando o fichero congelado cambió sale como **SUSPICIOUS**, con lo que
+cambió, y ni se ejecuta ni se marca. Esa es la idea: un agente que debilita el
+test que tiene que pasar no consigue la casilla verde. El coste es que un
+refactor legítimo del test también queda sospechoso hasta que ejecutes
+`--accept-change`. Los ficheros que aparecen después de congelar (el test que
+escribe una tarea 🔴) se congelan cuando se marca su paso. Sin fichero de lock,
+`verify` se comporta exactamente como antes.
+
+`--repeat N` (1–10) ejecuta la prueba de cada paso N veces y muestra
+`PASS (N/N)`, `FLAKY (k/N)` o `FAIL (0/N)`; solo `N/N` marca la casilla. Con
+`--final` se aplica a los pasos, no a los checks globales.
+
 ### Ejecutar una feature SDD
 
 El mismo motor sirve para Spec-Driven Development. Cuando una herramienta de
@@ -137,7 +173,7 @@ ai-workflow-kit/
 ├── .out-of-scope/                  # Features declinadas por diseño, con el razonamiento
 ├── bin/
 │   ├── cli.js                      # El instalador npx + dispatch de `verify` / `risk`
-│   ├── plan-verify.js              # El motor verify — plan.md + tasks.md, --recheck, --final
+│   ├── plan-verify.js              # El motor verify — plan.md + tasks.md, --recheck, --final, --freeze, --repeat
 │   └── risk.js                     # La señal de riesgo churn / fix-history detrás de `risk`
 ├── src/
 │   └── skills/                     # Fuentes de skills escritas a mano — las tres distribuciones se generan desde aquí

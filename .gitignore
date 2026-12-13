@@ -36,3 +36,6 @@ tmp/
 .claude/settings.local.json
 social/
 social/
+
+# SDD ephemeral implementation plans
+specs/**/.work/

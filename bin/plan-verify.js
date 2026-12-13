@@ -17,6 +17,12 @@
  *                 in .ak/config.md (Test/Lint/Typecheck/Build/E2E) and the
  *                 short and long loop of a CBRM lane in AGENTS.md; read-only
  *     --plan      prefer plan.md when tasks.md also exists
+ *     --freeze    lock every step's Verify command and contract files in
+ *                 specs/<slug>/verify.lock.json; from then on a step whose
+ *                 proof changed is SUSPICIOUS — not run, not ticked
+ *     --accept-change  re-lock what changed, after a human reviewed it
+ *     --repeat N  run each step's Verify N times (1–10); tick only on N/N,
+ *                 report FLAKY (k/N) otherwise
  *     --dry-run   print what would run, execute nothing
  *     --yes / -y  don't prompt before executing
  *
@@ -29,6 +35,10 @@ import fs from 'fs'
 import path from 'path'
 import readline from 'readline'
 import { spawnSync } from 'child_process'
+import {
+  LOCK_FILE, LOCK_VERSION, LockError, contractFiles, stepKeys, orphanKeys,
+  snapshotStep, checkStep, hashContent, readLock, writeLock,
+} from './verify-lock.js'
 
 const c = {
   reset: '\x1b[0m', bold: '\x1b[1m', green: '\x1b[32m',
@@ -44,11 +54,19 @@ const dim  = (s) => console.log(`${c.dim}  ${s}${c.reset}`)
 
 const CHECKBOX = /^(\s*)- \[([ xX])\]\s*(.*)$/
 const VERIFY   = /^\s*Verify:\s*`(.+?)`\s*$/
+const CONTRACT = /^\s*Contract tests:\s*(.+?)\s*$/
+
+/** `a.test.js`, `tests/**` or bare a.test.js, b.test.js → ['a.test.js', ...] */
+function parseContractTests(value) {
+  return value.split(',').map(s => s.trim().replace(/^`(.+)`$/, '$1').trim()).filter(Boolean)
+}
 
 /**
  * A step is a checkbox line plus the first `Verify:` line beneath it, before
  * the next checkbox. A checkbox with no Verify is still a step — it just
- * can't be machine-checked, and the runner refuses to tick it.
+ * can't be machine-checked, and the runner refuses to tick it. An optional
+ * `Contract tests:` line in the same block names the test files the proof
+ * relies on, for `--freeze` (see verify-lock.js).
  */
 export function parsePlan(text) {
   const lines = text.split(/\r?\n/)
@@ -59,10 +77,13 @@ export function parsePlan(text) {
     if (!m) return
 
     let verify = null
+    let contractTests = []
     for (let j = i + 1; j < lines.length; j++) {
       if (CHECKBOX.test(lines[j])) break
       const v = lines[j].match(VERIFY)
-      if (v) { verify = v[1].trim(); break }
+      if (v && verify === null) verify = v[1].trim()
+      const ct = lines[j].match(CONTRACT)
+      if (ct && contractTests.length === 0) contractTests = parseContractTests(ct[1])
     }
 
     steps.push({
@@ -70,6 +91,7 @@ export function parsePlan(text) {
       done: m[2].toLowerCase() === 'x',
       title: m[3].trim(),
       verify,
+      contractTests,
     })
   })
 
@@ -261,6 +283,155 @@ function runCommand(command, cwd) {
   return res.status === 0
 }
 
+/**
+ * Run a proof `runs` times — all of them, so a flaky proof is told apart from
+ * a failing one. A step passes only when every run passes.
+ */
+function runRepeat(command, cwd, runs) {
+  let passes = 0
+  for (let i = 0; i < runs; i++) if (runCommand(command, cwd)) passes++
+  return { passes, runs, passed: passes === runs, flaky: passes > 0 && passes < runs }
+}
+
+/** PASS (N/N) · FLAKY (k/N) · FAIL (0/N) — only printed when runs > 1. */
+function reportRepeat({ passes, runs, passed, flaky }) {
+  if (runs === 1) return
+  if (passed) ok(`PASS (${passes}/${runs})`)
+  else if (flaky) fail(`FLAKY (${passes}/${runs}) — the proof does not pass every time; leaving the box unticked.`)
+  else fail(`FAIL (0/${runs})`)
+}
+
+// ─── Frozen proof (verify.lock.json) ─────────────────────────────────────────
+
+/** Print why a step is suspicious. */
+function reportSuspicious(changes, slug) {
+  for (const ch of changes) {
+    if (ch.kind === 'command') {
+      fail('SUSPICIOUS — Verify command changed since it was locked')
+      dim(`locked:  ${ch.locked}`)
+      dim(`current: ${ch.current}`)
+    } else if (ch.kind === 'missing') {
+      fail(`SUSPICIOUS — ${ch.path} was locked but no longer exists`)
+    } else {
+      fail(`SUSPICIOUS — ${ch.path} changed since it was locked`)
+    }
+  }
+  dim(`Not run, not ticked. Review the change; if it is legitimate: ai-workflow-kit verify ${slug} --accept-change`)
+}
+
+/**
+ * Locked steps that are gone from the task list (renamed, renumbered,
+ * deleted). Reported as SUSPICIOUS and nothing runs: otherwise renaming a
+ * step would turn it into a new, unlocked one.
+ */
+function reportOrphans(orphans, slug) {
+  for (const key of orphans) fail(`SUSPICIOUS — locked step "${key}" is no longer in the task list (renamed, renumbered or removed)`)
+  dim(`Nothing was run. If the change is legitimate: ai-workflow-kit verify ${slug} --accept-change`)
+}
+
+/** The lock entry for a step, or ok when the spec or the step isn't locked. */
+function guardStep(lock, key, step, root) {
+  const entry = lock?.steps?.[key]
+  if (!entry || !step.verify) return { status: 'ok', changes: [] }
+  return checkStep(step, entry, root)
+}
+
+/**
+ * After a tick, lock what the step relies on and isn't locked yet — files a
+ * 🔴 task created after the freeze. An existing hash is never overwritten:
+ * changing one is --accept-change's job.
+ */
+function lockOnTick(lock, key, step, root) {
+  const snap = snapshotStep(step, root)
+  const entry = lock.steps[key]
+  if (!entry) { lock.steps[key] = snap; return }
+  for (const [rel, hash] of Object.entries(snap.files)) entry.files[rel] ??= hash
+}
+
+function runFreeze(plan, root) {
+  const dir = path.dirname(plan.file)
+  if (fs.existsSync(path.join(dir, LOCK_FILE))) {
+    fail(`${path.relative(root, path.join(dir, LOCK_FILE)).replaceAll('\\', '/')} already exists.`)
+    dim(`To re-lock what changed: ai-workflow-kit verify ${plan.slug} --accept-change`)
+    return 1
+  }
+
+  const { steps } = parsePlan(fs.readFileSync(plan.file, 'utf8'))
+  const keys = stepKeys(steps)
+  const lock = { version: LOCK_VERSION, frozenAt: new Date().toISOString(), steps: {} }
+  const cache = {}
+  let fileCount = 0
+
+  steps.forEach((step, i) => {
+    if (!step.verify) return
+    const { ignored, unmatched } = contractFiles(step, root, cache)
+    ignored.forEach(p => warn(`${keys[i]}: ${p} is outside the repo — not locked`))
+    unmatched.forEach(g => warn(`${keys[i]}: Contract tests \`${g}\` matches nothing yet — it will be locked when the step is ticked`))
+    lock.steps[keys[i]] = snapshotStep(step, root, cache)
+    const n = Object.keys(lock.steps[keys[i]].files).length
+    if (n === 0 && unmatched.length === 0) {
+      warn(`${keys[i]}: locks its command but no test file — add a \`Contract tests:\` line naming the tests it relies on`)
+    }
+    fileCount += n
+  })
+
+  writeLock(dir, lock)
+  ok(`Froze ${plan.slug}: ${Object.keys(lock.steps).length} command(s) and ${fileCount} file(s) in ${LOCK_FILE}`)
+  dim('From now on a step whose command or locked file changes is reported as SUSPICIOUS and is not ticked.')
+  return 0
+}
+
+async function runAcceptChange(plan, root, lock, { YES }) {
+  if (!lock) {
+    fail(`${plan.slug} has no ${LOCK_FILE} — nothing to accept.`)
+    dim(`Freeze the contract first: ai-workflow-kit verify ${plan.slug} --freeze`)
+    return 1
+  }
+
+  const { steps } = parsePlan(fs.readFileSync(plan.file, 'utf8'))
+  const keys = stepKeys(steps)
+  const pending = []
+  steps.forEach((step, i) => {
+    const result = guardStep(lock, keys[i], step, root)
+    if (result.status === 'suspicious') pending.push({ key: keys[i], step, changes: result.changes })
+  })
+  const orphans = orphanKeys(lock, keys)
+
+  if (pending.length === 0 && orphans.length === 0) {
+    ok('Nothing to accept — the lock matches.')
+    return 0
+  }
+
+  for (const { key, changes } of pending) {
+    for (const ch of changes) {
+      if (ch.kind === 'command') info(`${key}: Verify command  ${ch.locked}  →  ${ch.current}`)
+      else if (ch.kind === 'missing') info(`${key}: ${ch.path} removed from the lock (file no longer exists)`)
+      else info(`${key}: ${ch.path} re-locked with its current content`)
+    }
+  }
+  for (const key of orphans) info(`${key}: no longer in the task list — dropped from the lock`)
+
+  if (!YES) {
+    const go = await confirm('Accept these changes into the lock?')
+    if (!go) { info('Nothing changed.'); return 0 }
+  }
+
+  for (const { key, step, changes } of pending) {
+    const entry = lock.steps[key]
+    const snap = snapshotStep(step, root)
+    for (const ch of changes) {
+      if (ch.kind === 'command') entry.command = step.verify
+      else if (ch.kind === 'missing') delete entry.files[ch.path]
+      else entry.files[ch.path] = hashContent(fs.readFileSync(path.join(root, ch.path), 'utf8'))
+    }
+    for (const [rel, hash] of Object.entries(snap.files)) entry.files[rel] ??= hash
+  }
+  for (const key of orphans) delete lock.steps[key]
+  writeLock(path.dirname(plan.file), lock)
+  ok(`Accepted ${pending.length + orphans.length} change(s) into ${LOCK_FILE}.`)
+  return 0
+}
+
 // ─── Final verification ──────────────────────────────────────────────────────
 
 /**
@@ -270,9 +441,11 @@ function runCommand(command, cwd) {
  * --final happened to pass once, it's done when the file says so and this
  * still agrees.
  */
-async function runFinal(plan, root, { DRY, YES }) {
+async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
   const raw = fs.readFileSync(plan.file, 'utf8')
   const { steps } = parsePlan(raw)
+  const keys = stepKeys(steps)
+  const keyOf = new Map(steps.map((s, i) => [s, keys[i]]))
 
   if (steps.length === 0) {
     warn(`${path.relative(root, plan.file)} has no checkbox steps.`)
@@ -300,12 +473,27 @@ async function runFinal(plan, root, { DRY, YES }) {
     return 1
   }
 
+  const orphans = orphanKeys(lock, keys)
+  if (orphans.length > 0) {
+    reportOrphans(orphans, plan.slug)
+    console.log()
+    console.log(`  Result: ${c.red}${c.bold}FAIL${c.reset}`)
+    console.log()
+    return 1
+  }
+
   if (DRY) {
-    checkable.forEach(s => { console.log(`${c.bold}  task:${c.reset} ${s.title}`); dim(`$ ${s.verify}`) })
+    let dryFail = 0
+    checkable.forEach(s => {
+      console.log(`${c.bold}  task:${c.reset} ${s.title}`)
+      dim(`$ ${s.verify}`)
+      const guard = guardStep(lock, keyOf.get(s), s, root)
+      if (guard.status === 'suspicious') { dryFail++; reportSuspicious(guard.changes, plan.slug) }
+    })
     globals.forEach(g => { console.log(`${c.bold}  ${g.key}:${c.reset}`); dim(`$ ${g.command}`) })
     console.log()
     info(`Dry run — ${checkable.length + globals.length} command(s) shown, nothing executed.`)
-    return 0
+    return dryFail > 0 ? 1 : 0
   }
 
   if (!YES) {
@@ -314,19 +502,29 @@ async function runFinal(plan, root, { DRY, YES }) {
     console.log()
   }
 
-  let taskPass = 0, taskFail = 0, regressions = 0
+  let taskPass = 0, taskFail = 0, regressions = 0, suspicious = 0, flaky = 0
 
   for (const step of checkable) {
     console.log(`${c.bold}  task:${c.reset} ${step.title}`)
     dim(`$ ${step.verify}`)
     console.log()
-    const passed = runCommand(step.verify, root)
+    const guard = guardStep(lock, keyOf.get(step), step, root)
+    if (guard.status === 'suspicious') {
+      taskFail++
+      suspicious++
+      reportSuspicious(guard.changes, plan.slug)
+      console.log()
+      continue
+    }
+    const result = runRepeat(step.verify, root, REPEAT)
     console.log()
-    if (passed) {
+    reportRepeat(result)
+    if (result.passed) {
       taskPass++
       ok('PASS')
     } else {
       taskFail++
+      if (result.flaky) flaky++
       if (step.done) {
         regressions++
         fail('Regression — this step was ticked but its Verify no longer passes.')
@@ -365,6 +563,8 @@ async function runFinal(plan, root, { DRY, YES }) {
     console.log(`  ${pad(r.key)}${verdict}${what}`)
   }
   if (regressions > 0) console.log(`  ${pad('Regressions')}${c.red}${regressions}${c.reset}`)
+  if (suspicious > 0) console.log(`  ${pad('Suspicious')}${c.red}${suspicious}${c.reset}`)
+  if (flaky > 0) console.log(`  ${pad('Flaky')}${c.red}${flaky}${c.reset}`)
   console.log()
   console.log(`  Result: ${allPassed ? `${c.green}${c.bold}PASS${c.reset}` : `${c.red}${c.bold}FAIL${c.reset}`}`)
   console.log()
@@ -374,9 +574,35 @@ async function runFinal(plan, root, { DRY, YES }) {
 
 // ─── Main ────────────────────────────────────────────────────────────────────
 
+/**
+ * `--repeat N` / `--repeat=N` → { repeat, rest } with the value taken out of
+ * the positional arguments; repeat is NaN when the flag is malformed.
+ */
+function takeRepeat(argv) {
+  const rest = []
+  let repeat = 1
+  const toCount = (value) => (/^\d+$/.test(value ?? '') ? Number(value) : NaN)
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a.startsWith('--repeat=')) {
+      repeat = toCount(a.slice('--repeat='.length))
+    } else if (a === '--repeat') {
+      const value = argv[i + 1]
+      repeat = toCount(value)
+      // Consume the value even when malformed, so `--repeat x` isn't read as a slug.
+      if (value !== undefined && !value.startsWith('-')) i++
+    } else {
+      rest.push(a)
+    }
+  }
+  return { repeat, rest }
+}
+
 export async function runVerify(argv, { root = process.cwd() } = {}) {
-  const flags = new Set(argv.filter(a => a.startsWith('-')))
-  const slug  = argv.find(a => !a.startsWith('-'))
+  const { repeat: REPEAT, rest } = takeRepeat(argv)
+  const flags = new Set(rest.filter(a => a.startsWith('-')))
+  const slug  = rest.find(a => !a.startsWith('-'))
 
   const ALL     = flags.has('--all')
   const RECHECK = flags.has('--recheck')
@@ -384,15 +610,45 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
   const YES     = flags.has('--yes') || flags.has('-y')
   const FINAL   = flags.has('--final')
   const PLAN    = flags.has('--plan')
+  const FREEZE  = flags.has('--freeze')
+  const ACCEPT  = flags.has('--accept-change')
 
-  const resolved = resolvePlan(slug, root, { recheck: RECHECK, final: FINAL, preferPlan: PLAN })
+  if (!Number.isInteger(REPEAT) || REPEAT < 1 || REPEAT > 10) {
+    fail('--repeat takes an integer from 1 to 10')
+    return 1
+  }
+
+  const resolved = resolvePlan(slug, root, {
+    recheck: RECHECK, final: FINAL || FREEZE || ACCEPT, preferPlan: PLAN,
+  })
   if (!resolved.plan) return resolved.code ?? 1
   const plan = resolved.plan
 
-  if (FINAL) return runFinal(plan, root, { DRY, YES })
+  if (FREEZE) return runFreeze(plan, root)
+
+  let lock
+  try {
+    lock = readLock(path.dirname(plan.file))
+  } catch (err) {
+    if (!(err instanceof LockError)) throw err
+    fail(err.message)
+    dim('A lock that cannot be read is not ignored. Fix or restore it from git before verifying.')
+    return 1
+  }
+
+  if (ACCEPT) return runAcceptChange(plan, root, lock, { YES })
+  if (FINAL) return runFinal(plan, root, { DRY, YES, REPEAT, lock })
 
   const raw = fs.readFileSync(plan.file, 'utf8')
   let { lines, steps, statusLine } = parsePlan(raw)
+  const keys = stepKeys(steps)
+  const keyOf = new Map(steps.map((s, i) => [s, keys[i]]))
+
+  const orphans = orphanKeys(lock, keys)
+  if (orphans.length > 0) {
+    reportOrphans(orphans, plan.slug)
+    return 1
+  }
 
   if (steps.length === 0) {
     warn(`${path.relative(root, plan.file)} has no checkbox steps.`)
@@ -429,6 +685,15 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
 
     dim(`$ ${step.verify}`)
 
+    const guard = guardStep(lock, keyOf.get(step), step, root)
+    if (guard.status === 'suspicious') {
+      failed++
+      reportSuspicious(guard.changes, plan.slug)
+      if (RECHECK) fail('Regression — this step was ticked but its locked proof changed.')
+      console.log()
+      break
+    }
+
     if (DRY) { console.log(); ran++; continue }
 
     if (!YES) {
@@ -437,11 +702,12 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
     }
 
     console.log()
-    const passed = runCommand(step.verify, root)
+    const result = runRepeat(step.verify, root, REPEAT)
     ran++
     console.log()
+    reportRepeat(result)
 
-    if (!passed) {
+    if (!result.passed) {
       failed++
       if (RECHECK) {
         fail('Regression — this step was ticked but its Verify no longer passes.')
@@ -458,6 +724,10 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
     } else {
       lines = tick(lines, step.line)
       fs.writeFileSync(plan.file, lines.join('\n'))
+      if (lock) {
+        lockOnTick(lock, keyOf.get(step), step, root)
+        writeLock(path.dirname(plan.file), lock)
+      }
       ok(`Ticked: ${step.title}`)
     }
     console.log()
