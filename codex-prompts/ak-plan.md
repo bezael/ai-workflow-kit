@@ -102,6 +102,10 @@ the one that produces something checkable.
    npx ai-workflow-kit verify <slug> --final    # every step + the global checks from .ak/config.md
    ```
 
+   Right after approval, `npx ai-workflow-kit verify <slug> --freeze` locks each
+   step's Verify command and the test files it names: from then on a step whose
+   proof was edited is reported SUSPICIOUS instead of ticked.
+
 7. **When every box is ticked**: set `Status: done`, then run the review skill on the changed files before considering the task complete.
 
    `--recheck` re-runs the commands behind steps already ticked. Worth doing
