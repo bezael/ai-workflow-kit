@@ -11,6 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import crypto from 'crypto'
 import { parsePlan, tick, setStatus, findPlans, runVerify } from '../../bin/plan-verify.js'
 
 let root
@@ -526,5 +527,307 @@ describe('review findings', () => {
     const { code, out } = await capture(() => runVerify(['locked', '--final', '--dry-run'], { root }))
     expect(code).toBe(1)
     expect(out).toMatch(/SUSPICIOUS — tests\/check\.js changed/)
+  })
+})
+
+// ─── UNSCORED (specs/verify-proof-validity) ──────────────────────────────────
+
+describe('unscored', () => {
+  const one = (cmd, done = false) => `# Plan\nStatus: approved\n## Steps\n- [${done ? 'x' : ' '}] 1. Step\n      Verify: \`${cmd}\`\n`
+  const two = (a, b) => `# Plan\nStatus: approved\n## Steps\n- [ ] 1. First\n      Verify: \`${a}\`\n- [ ] 2. Second\n      Verify: \`${b}\`\n`
+  // Exits 127 on its second run only: one run that could not produce a verdict.
+  const SOMETIMES_MISSING = `const fs=require('fs');const n=(fs.existsSync('count.txt')?+fs.readFileSync('count.txt','utf8'):0)+1;fs.writeFileSync('count.txt',String(n));process.exit(n===2?127:0)\n`
+  const FENCE = '```'
+
+  it('reports a command that is not found as UNSCORED, not FAIL, and leaves it unticked', async () => {
+    writePlan('demo', one('exit 127'))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/UNSCORED — command not found/)
+    expect(out).not.toMatch(/Verify failed/)
+    expect(read('demo')).toContain('- [ ] 1. Step')
+  })
+
+  it('reports a command that is not executable as UNSCORED', async () => {
+    writePlan('demo', one('exit 126'))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/UNSCORED — not executable/)
+  })
+
+  it('stops --all at an UNSCORED step', async () => {
+    writePlan('demo', two('exit 127', 'true'))
+    const { code } = await capture(() => runVerify(['demo', '--all', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(read('demo')).toContain('- [ ] 2. Second')
+  })
+
+  it('does not count an UNSCORED ticked step as a regression in --recheck, and leaves the box', async () => {
+    writePlan('demo', one('exit 127', true))
+    const { code, out } = await capture(() => runVerify(['demo', '--recheck', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/UNSCORED — command not found/)
+    expect(out).not.toMatch(/Regression/)
+    expect(read('demo')).toContain('- [x] 1. Step')
+  })
+
+  it('reports UNSCORED, not FLAKY, when one of the repeats could not run', async () => {
+    writeFile('sometimes.js', SOMETIMES_MISSING)
+    writePlan('demo', one('node sometimes.js'))
+    const { code, out } = await capture(() => runVerify(['demo', '--repeat', '3', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/UNSCORED \(2\/3 scored\)/)
+    expect(out).not.toMatch(/FLAKY/)
+    expect(read('demo')).toContain('- [ ] 1. Step')
+  })
+
+  it('gives UNSCORED its own row in the --final summary and fails the result', async () => {
+    writePlan('demo', two('true', 'exit 127'))
+    const { code, out } = await capture(() => runVerify(['demo', '--final', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/Unscored\s+1/)
+    expect(out).not.toMatch(/Regressions/)
+    expect(out).toMatch(/Result: FAIL/)
+  })
+
+  it('labels an UNSCORED global check and fails the final', async () => {
+    writeFile('.ak/config.md', '# Config\n\n## Commands\n- Test: `exit 127`\n')
+    writePlan('demo', one('true'))
+    const { code, out } = await capture(() => runVerify(['demo', '--final', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/Test\s+UNSCORED/)
+  })
+
+  it('labels a known-red lane command that could not run as UNSCORED, without failing the final', async () => {
+    writeFile('AGENTS.md', `#### Short loop\n\n${FENCE}bash\nexit 127   # known red: tool not installed\n${FENCE}\n`)
+    writePlan('demo', one('true'))
+    const { code, out } = await capture(() => runVerify(['demo', '--final', '--yes'], { root }))
+    expect(code).toBe(0)
+    expect(out).toMatch(/Lane\s+UNSCORED/)
+    expect(out).toMatch(/Result: PASS/)
+  })
+})
+
+describe('timeout', () => {
+  const one = (cmd) => `# Plan\nStatus: approved\n## Steps\n- [ ] 1. Step\n      Verify: \`${cmd}\`\n`
+  const SLEEP = (ms) => `node -e "setTimeout(() => {}, ${ms})"`
+
+  it('kills a run that outlives --timeout and reports it UNSCORED', async () => {
+    writePlan('demo', one(SLEEP(5000)))
+    const { code, out } = await capture(() => runVerify(['demo', '--timeout', '1', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/UNSCORED — timed out after 1 s/)
+    expect(read('demo')).toContain('- [ ] 1. Step')
+  })
+
+  it('accepts --timeout=N', async () => {
+    writePlan('demo', one(SLEEP(5000)))
+    const { out } = await capture(() => runVerify(['demo', '--timeout=1', '--yes'], { root }))
+    expect(out).toMatch(/UNSCORED — timed out after 1 s/)
+  })
+
+  it('applies --timeout to the global checks of --final', async () => {
+    writeFile('.ak/config.md', `# Config\n\n## Commands\n- Test: \`${SLEEP(5000)}\`\n`)
+    writePlan('demo', one('true'))
+    const { code, out } = await capture(() => runVerify(['demo', '--final', '--timeout', '1', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/Test\s+UNSCORED/)
+  })
+
+  it.each(['0', '86401', 'x'])('rejects --timeout %s before running anything', async (n) => {
+    writeFile('tests/check.js', CHECK)
+    writePlan('demo', one('node tests/check.js'))
+    const { code, out } = await capture(() => runVerify(['demo', '--timeout', n, '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/--timeout takes an integer number of seconds from 1 to 86400/)
+    expect(exists('ran.marker')).toBe(false)
+  })
+
+  it('caps nothing without the flag', async () => {
+    writePlan('demo', one(SLEEP(2000)))
+    const { code } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(0)
+    expect(read('demo')).toContain('- [x] 1. Step')
+  })
+})
+
+// ─── Canaries through runVerify (specs/verify-proof-validity) ────────────────
+
+import { spawnSync as spawnGit } from 'child_process'
+
+describe('canary', () => {
+  const PATCH = 'specs/demo/canaries/off-by-one.patch'
+  const SUM = 'module.exports = (a, b) => a + b\n'
+  // Counts its runs, then checks the sum strictly or loosely.
+  const CHECK_JS = (strict) => `const fs=require('fs');const n=(fs.existsSync('count.txt')?+fs.readFileSync('count.txt','utf8'):0)+1;fs.writeFileSync('count.txt',String(n));const s=require('./sum');process.exit(${strict ? 's(2,2)===4' : "typeof s(2,2)==='number'"}?0:1)\n`
+  const runs = () => Number(fs.readFileSync(path.join(root, 'count.txt'), 'utf8'))
+  const git = (...args) => {
+    const res = spawnGit('git', args, { cwd: root, encoding: 'utf8' })
+    if (res.status !== 0) throw new Error(`git ${args.join(' ')}: ${res.stderr}`)
+    return res.stdout
+  }
+  const step = (n, verify, canary = PATCH, done = false) =>
+    `- [${done ? 'x' : ' '}] ${n}. Step ${n}\n      Verify: \`${verify}\`\n${canary ? `      Canary: \`${canary}\`\n` : ''}`
+  const plan = (...steps) => `# Plan\nStatus: approved\n## Steps\n${steps.join('')}`
+
+  beforeEach(() => {
+    git('init', '-q')
+    git('config', 'user.email', 'test@example.com')
+    git('config', 'user.name', 'test')
+    writeFile('sum.js', SUM)
+    writeFile('strict.js', CHECK_JS(true))
+    writeFile('loose.js', CHECK_JS(false))
+    writeFile('.gitignore', 'count.txt\n')
+    git('add', '.')
+    git('commit', '-qm', 'init')
+    writeFile('sum.js', SUM.replace('a + b', 'a + b + 1'))
+    writeFile(PATCH, git('diff', '--', 'sum.js'))
+    writeFile('sum.js', SUM)
+  })
+
+  it('parsePlan reads the Canary: line', () => {
+    const { steps } = parsePlan(plan('- [ ] 1. Step\n      Verify: `node strict.js`\n      Canary: `a.patch`, `b.patch`\n'))
+    expect(steps[0].canaries).toEqual(['a.patch', 'b.patch'])
+  })
+
+  it('ticks a step whose proof catches its canary', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js')))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(0)
+    expect(out).toMatch(/PASS · canary caught \(1\/1\)/)
+    expect(read('demo')).toContain('- [x] 1. Step 1')
+    expect(fs.readFileSync(path.join(root, 'sum.js'), 'utf8')).toBe(SUM)
+  })
+
+  it('reports a proof that lets the canary survive as WEAK and leaves it unticked', async () => {
+    writePlan('demo', plan(step(1, 'node loose.js')))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/WEAK — canary specs\/demo\/canaries\/off-by-one\.patch survived/)
+    expect(read('demo')).toContain('- [ ] 1. Step 1')
+    expect(fs.readFileSync(path.join(root, 'sum.js'), 'utf8')).toBe(SUM)
+  })
+
+  it('applies no canary when the plain Verify fails', async () => {
+    writeFile('sum.js', SUM.replace('a + b', 'a - b'))
+    writePlan('demo', plan(step(1, 'node strict.js')))
+    const { code } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(runs()).toBe(1)
+  })
+
+  it('reports a missing canary as UNSCORED', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js', 'specs/demo/canaries/none.patch')))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/UNSCORED — canary specs\/demo\/canaries\/none\.patch not found/)
+  })
+
+  it('runs canaries in --recheck and --final, with a Weak row', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js', PATCH, true), step(2, 'node loose.js', PATCH, true)))
+    const recheck = await capture(() => runVerify(['demo', '--recheck', '--yes'], { root }))
+    expect(recheck.code).toBe(1)
+    expect(recheck.out).toMatch(/WEAK — canary/)
+    const final = await capture(() => runVerify(['demo', '--final', '--yes'], { root }))
+    expect(final.code).toBe(1)
+    expect(final.out).toMatch(/Weak\s+1/)
+    expect(final.out).toMatch(/Result: FAIL/)
+  })
+
+  it('lists canaries in --dry-run and applies nothing', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js')))
+    const before = git('status', '--porcelain')
+    const { out } = await capture(() => runVerify(['demo', '--dry-run'], { root }))
+    expect(out).toMatch(/canary: specs\/demo\/canaries\/off-by-one\.patch/)
+    expect(fs.existsSync(path.join(root, 'count.txt'))).toBe(false)
+    expect(git('status', '--porcelain')).toBe(before)
+  })
+
+  it('repeats the plain Verify N times and runs each canary once', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js')))
+    const { code } = await capture(() => runVerify(['demo', '--repeat', '3', '--yes'], { root }))
+    expect(code).toBe(0)
+    expect(runs()).toBe(4)
+  })
+
+  it('behaves as today for a step without a Canary: line', async () => {
+    writePlan('demo', plan(step(1, 'node loose.js', null)))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(0)
+    expect(out).not.toMatch(/canary/i)
+    expect(runs()).toBe(1)
+  })
+
+  it('reverts a canary left applied by an interrupted run before anything else', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js', null)))
+    writeFile('.ak/canary-backup/sum.js', SUM)
+    writeFile('sum.js', SUM.replace('a + b', 'a + b + 1'))
+    const applied = crypto.createHash('sha256').update(fs.readFileSync(path.join(root, 'sum.js'))).digest('hex')
+    writeFile('.ak/canary-applied.json', JSON.stringify({ version: 1, patch: PATCH, startedAt: '2026-12-23T00:00:00Z', files: [{ path: 'sum.js', existed: true, appliedHash: applied }] }))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(0)
+    expect(out.indexOf('Reverted canary left applied by an interrupted run')).toBeGreaterThanOrEqual(0)
+    expect(out.indexOf('Reverted canary')).toBeLessThan(out.indexOf('Step 1'))
+    expect(fs.readFileSync(path.join(root, 'sum.js'), 'utf8')).toBe(SUM)
+  })
+
+  it('canary lock: an edited canary is SUSPICIOUS after --freeze, and nothing is applied', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js')))
+    await capture(() => runVerify(['demo', '--freeze', '--yes'], { root }))
+    writeFile(PATCH, fs.readFileSync(path.join(root, PATCH), 'utf8').replace('a + b + 1', 'a + b + 0'))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/SUSPICIOUS — specs\/demo\/canaries\/off-by-one\.patch changed since it was locked/)
+    expect(fs.existsSync(path.join(root, 'count.txt'))).toBe(false)
+  })
+
+  it('canary lock: a deleted canary is SUSPICIOUS after --freeze', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js')))
+    await capture(() => runVerify(['demo', '--freeze', '--yes'], { root }))
+    fs.rmSync(path.join(root, PATCH))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/SUSPICIOUS — specs\/demo\/canaries\/off-by-one\.patch was locked but no longer exists/)
+  })
+
+  // Windows can't deliver SIGINT to another process; there the next run's recovery covers it.
+  it.skipIf(process.platform === 'win32')('SIGINT while a canary is applied reverts it', async () => {
+    // A strict proof that takes 3 s, so the canary is still applied when SIGINT arrives.
+    writeFile('slow.js', "setTimeout(() => process.exit(require('./sum')(2, 2) === 4 ? 0 : 1), 3000)\n")
+    writePlan('demo', `# Plan\nStatus: approved\n## Steps\n- [ ] 1. Step\n      Verify: \`node slow.js\`\n      Canary: \`${PATCH}\`\n`)
+    const cli = path.resolve('bin/cli.js')
+    const { spawn } = await import('child_process')
+    const child = spawn(process.execPath, [cli, 'verify', 'demo', '--yes'], { cwd: root, stdio: 'ignore' })
+    const marker = path.join(root, '.ak/canary-applied.json')
+    const applied = () => fs.existsSync(marker) && /"stage": "applied"/.test(fs.readFileSync(marker, 'utf8'))
+    for (let i = 0; i < 200 && !applied(); i++) await new Promise(r => setTimeout(r, 50))
+    expect(fs.existsSync(marker)).toBe(true)
+    child.kill('SIGINT')
+    const code = await new Promise(r => child.on('exit', (c, sig) => r(c ?? sig)))
+    expect(code).toBe(130)
+    expect(fs.readFileSync(path.join(root, 'sum.js'), 'utf8')).toBe(SUM)
+    expect(fs.existsSync(marker)).toBe(false)
+  }, 20000)
+
+  it('--dry-run reports a leftover canary but restores nothing', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js', null)))
+    writeFile('.ak/canary-backup/sum.js', SUM)
+    writeFile('sum.js', SUM.replace('a + b', 'a + b + 1'))
+    writeFile('.ak/canary-applied.json', JSON.stringify({ version: 1, patch: PATCH, startedAt: 'x', stage: 'applied', files: [{ path: 'sum.js', existed: true, appliedHash: 'f'.repeat(64) }] }))
+    const { out } = await capture(() => runVerify(['demo', '--dry-run'], { root }))
+    expect(out).toMatch(/A canary is still applied/)
+    expect(fs.readFileSync(path.join(root, 'sum.js'), 'utf8')).toContain('a + b + 1')
+    expect(fs.existsSync(path.join(root, '.ak/canary-applied.json'))).toBe(true)
+  })
+
+  it('runs nothing when a leftover canary cannot be restored', async () => {
+    writePlan('demo', plan(step(1, 'node strict.js', null)))
+    writeFile('.ak/canary-backup/sum.js', SUM)
+    writeFile('sum.js', 'edited by hand\n')
+    writeFile('.ak/canary-applied.json', JSON.stringify({ version: 1, patch: PATCH, startedAt: '2026-12-23T00:00:00Z', files: [{ path: 'sum.js', existed: true, appliedHash: 'f'.repeat(64) }] }))
+    const { code, out } = await capture(() => runVerify(['demo', '--yes'], { root }))
+    expect(code).toBe(1)
+    expect(out).toMatch(/canary-backup/)
+    expect(fs.existsSync(path.join(root, 'count.txt'))).toBe(false)
   })
 })

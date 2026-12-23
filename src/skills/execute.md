@@ -101,6 +101,12 @@ If the engine reports **SUSPICIOUS**, the task list was frozen (`--freeze`) and
 the task's Verify command or a locked test changed: stop and show the user what
 changed. Never re-lock it yourself with `--accept-change` — that is the user's call.
 
+If it reports **WEAK**, the proof passed with the step's `Canary:` patch
+applied: strengthen the test so it rejects that wrong implementation — never
+edit or delete the canary. If it reports **UNSCORED**, the proof could not run
+(command missing, not executable, timed out): fix the environment or tell the
+user, and don't change the code to make it go away.
+
 - **PASS** → report it, and stop (default mode). If the user asked to
   `continue`, move to the next task and repeat from Step 1.
 - **FAIL** → diagnose from the command's real output, apply the **minimal**

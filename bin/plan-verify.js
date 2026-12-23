@@ -23,8 +23,17 @@
  *     --accept-change  re-lock what changed, after a human reviewed it
  *     --repeat N  run each step's Verify N times (1–10); tick only on N/N,
  *                 report FLAKY (k/N) otherwise
+ *     --timeout S cap each Verify and canary run at S seconds (1–86400); a run
+ *                 that outlives it is killed with its process tree: UNSCORED
  *     --dry-run   print what would run, execute nothing
  *     --yes / -y  don't prompt before executing
+ *
+ *   A step may carry a `Canary:` line: patch files that make the code
+ *   known-wrong. After its Verify passes, each canary is applied, the Verify
+ *   re-run and the files restored; a proof that still passes is WEAK, not
+ *   ticked (see verify-canary.js). A run that could not produce a verdict —
+ *   command not found / not executable, spawn error, --timeout — is UNSCORED:
+ *   never PASS, never FAIL, never ticked.
  *
  * SAFETY: the commands come from a markdown file in the working tree. A
  * `specs/` directory from a repo you don't trust can run anything your shell
@@ -34,11 +43,12 @@
 import fs from 'fs'
 import path from 'path'
 import readline from 'readline'
-import { spawnSync } from 'child_process'
+import { spawn, spawnSync } from 'child_process'
 import {
   LOCK_FILE, LOCK_VERSION, LockError, contractFiles, stepKeys, orphanKeys,
   snapshotStep, checkStep, hashContent, readLock, writeLock,
 } from './verify-lock.js'
+import { classifyRun, canaryPaths, runCanaries, recoverCanary, CanaryError, MARKER } from './verify-canary.js'
 
 const c = {
   reset: '\x1b[0m', bold: '\x1b[1m', green: '\x1b[32m',
@@ -49,12 +59,15 @@ const warn = (s) => console.log(`${c.yellow}⚠${c.reset}  ${s}`)
 const fail = (s) => console.log(`${c.red}✗${c.reset}  ${s}`)
 const info = (s) => console.log(`${c.cyan}ℹ${c.reset}  ${s}`)
 const dim  = (s) => console.log(`${c.dim}  ${s}${c.reset}`)
+// UNSCORED is neither a pass nor a fail: its own mark, so it never reads as either.
+const unscoredMark = (s) => console.log(`${c.yellow}?${c.reset}  ${s}`)
 
 // ─── Parsing ─────────────────────────────────────────────────────────────────
 
 const CHECKBOX = /^(\s*)- \[([ xX])\]\s*(.*)$/
 const VERIFY   = /^\s*Verify:\s*`(.+?)`\s*$/
 const CONTRACT = /^\s*Contract tests:\s*(.+?)\s*$/
+const CANARY   = /^\s*Canary:\s*(.+?)\s*$/
 
 /** `a.test.js`, `tests/**` or bare a.test.js, b.test.js → ['a.test.js', ...] */
 function parseContractTests(value) {
@@ -78,12 +91,15 @@ export function parsePlan(text) {
 
     let verify = null
     let contractTests = []
+    let canaries = []
     for (let j = i + 1; j < lines.length; j++) {
       if (CHECKBOX.test(lines[j])) break
       const v = lines[j].match(VERIFY)
       if (v && verify === null) verify = v[1].trim()
       const ct = lines[j].match(CONTRACT)
       if (ct && contractTests.length === 0) contractTests = parseContractTests(ct[1])
+      const cn = lines[j].match(CANARY)
+      if (cn && canaries.length === 0) canaries = parseContractTests(cn[1])
     }
 
     steps.push({
@@ -92,6 +108,7 @@ export function parsePlan(text) {
       title: m[3].trim(),
       verify,
       contractTests,
+      canaries,
     })
   })
 
@@ -278,28 +295,142 @@ function confirm(question) {
   })
 }
 
-function runCommand(command, cwd) {
-  const res = spawnSync(command, { shell: true, stdio: 'inherit', cwd })
-  return res.status === 0
+/**
+ * Run one command → { verdict: 'pass' | 'fail' | 'unscored', reason? } (see
+ * verify-canary.js). Without a timeout this is a plain spawnSync. With one (or
+ * `async`, used while a canary is applied), it is a spawn whose
+ * run is killed with its whole process tree on timeout or Ctrl-C: killing only the
+ * shell would leave the real command running in the user's repo (cmd.exe never
+ * passes the kill on; sh doesn't always exec).
+ */
+async function runCommand(command, cwd, timeoutS, { async = false, exitOnInterrupt = true } = {}) {
+  // spawnSync blocks the event loop, and a Ctrl-C that arrives meanwhile is
+  // lost when a SIGINT listener exists; a canary run needs that listener.
+  if (!timeoutS && !async) {
+    const res = spawnSync(command, { shell: true, stdio: 'inherit', cwd })
+    return classifyRun(res, timeoutS, { command, cwd })
+  }
+  const res = await new Promise((resolve) => {
+    const win = process.platform === 'win32'
+    // stdin ignored: a detached child is a background process group, and one
+    // that reads the terminal would stop on SIGTTIN and hang.
+    const child = spawn(command, { shell: true, stdio: ['ignore', 'inherit', 'inherit'], cwd, detached: !win })
+    let timedOut = false
+    // detached puts the child in its own process group, out of reach of the
+    // terminal's Ctrl-C: pass it on, then exit as an interrupted run would —
+    // unless the caller (a canary) must restore files first and exits itself.
+    const onInterrupt = () => { killTree(child.pid, win); if (exitOnInterrupt) process.exit(130) }
+    process.once('SIGINT', onInterrupt)
+    const timer = timeoutS ? setTimeout(() => {
+      timedOut = true
+      killTree(child.pid, win)
+    }, timeoutS * 1000) : null
+    const done = () => { clearTimeout(timer); process.removeListener('SIGINT', onInterrupt) }
+    child.on('error', (error) => { done(); resolve({ status: null, signal: null, error }) })
+    child.on('exit', (status, signal) => {
+      done()
+      resolve(timedOut
+        ? { status, signal, error: Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }) }
+        : { status, signal })
+    })
+  })
+  return classifyRun(res, timeoutS, { command, cwd })
+}
+
+function killTree(pid, win) {
+  if (pid === undefined) return
+  try {
+    if (win) spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' })
+    else process.kill(-pid, 'SIGKILL') // detached → its own process group
+  } catch { /* already gone */ }
 }
 
 /**
  * Run a proof `runs` times — all of them, so a flaky proof is told apart from
- * a failing one. A step passes only when every run passes.
+ * a failing one. A step passes only when every run passes; a run that could
+ * not produce a verdict makes the whole step UNSCORED, not FLAKY.
  */
-function runRepeat(command, cwd, runs) {
-  let passes = 0
-  for (let i = 0; i < runs; i++) if (runCommand(command, cwd)) passes++
-  return { passes, runs, passed: passes === runs, flaky: passes > 0 && passes < runs }
+async function runRepeat(command, cwd, runs, timeoutS) {
+  let passes = 0, unscored = 0, reason = null
+  for (let i = 0; i < runs; i++) {
+    const run = await runCommand(command, cwd, timeoutS)
+    if (run.verdict === 'pass') passes++
+    else if (run.verdict === 'unscored') { unscored++; reason ??= run.reason }
+  }
+  return {
+    passes, runs, unscored, reason,
+    passed: passes === runs,
+    flaky: unscored === 0 && passes > 0 && passes < runs,
+  }
+}
+
+/** UNSCORED — <reason>, or UNSCORED (k/N scored) — <reason> with --repeat. */
+function reportUnscored({ runs, unscored, reason }) {
+  const scored = runs > 1 ? ` (${runs - unscored}/${runs} scored)` : ''
+  unscoredMark(`UNSCORED${scored} — ${reason}`)
+  dim('The proof could not produce a verdict: fix the environment, not the code. Not ticked.')
 }
 
 /** PASS (N/N) · FLAKY (k/N) · FAIL (0/N) — only printed when runs > 1. */
-function reportRepeat({ passes, runs, passed, flaky }) {
-  if (runs === 1) return
+function reportRepeat({ passes, runs, passed, flaky, unscored }) {
+  if (unscored > 0 || runs === 1) return
   if (passed) ok(`PASS (${passes}/${runs})`)
   else if (flaky) fail(`FLAKY (${passes}/${runs}) — the proof does not pass every time; leaving the box unticked.`)
   else fail(`FAIL (0/${runs})`)
 }
+
+/**
+ * The whole proof of one step: its Verify ×repeat, then each canary once.
+ * → { kind: 'pass' | 'fail' | 'flaky' | 'unscored' | 'weak', result, caught,
+ * canary, reason }. Reports as it goes. A canary that can't be reverted
+ * throws CanaryError: the caller must stop the whole run.
+ */
+async function proveStep(step, root, { REPEAT, TIMEOUT }) {
+  const result = await runRepeat(step.verify, root, REPEAT, TIMEOUT)
+  console.log()
+  reportRepeat(result)
+  if (result.unscored > 0) { reportUnscored(result); return { kind: 'unscored', result } }
+  if (!result.passed) return { kind: result.flaky ? 'flaky' : 'fail', result }
+  if (!step.canaries?.length) return { kind: 'pass', result, caught: 0 }
+
+  const { files, ignored, missing } = canaryPaths(step, root)
+  const refused = ignored.map(p => `canary ${p} is outside the repo`).concat(missing.map(p => `canary ${p} not found`))
+  if (refused.length > 0) {
+    reportUnscored({ runs: 1, unscored: 1, reason: refused[0] })
+    return { kind: 'unscored', result, reason: refused[0] }
+  }
+
+  for (const f of files) dim(`canary: ${f}`)
+  const outcomes = await runCanaries({ ...step, canaries: files }, root, (cmd) => runCommand(cmd, root, TIMEOUT, { async: true, exitOnInterrupt: false }))
+  console.log()
+  const last = outcomes[outcomes.length - 1]
+  if (last.status === 'weak') {
+    fail(`WEAK — canary ${last.path} survived: the proof passes against a known-wrong implementation`)
+    dim('Not ticked. Make the proof assert the behavior the canary breaks.')
+    return { kind: 'weak', result, canary: last.path }
+  }
+  if (last.status === 'unscored') {
+    reportUnscored({ runs: 1, unscored: 1, reason: last.reason })
+    return { kind: 'unscored', result, reason: last.reason }
+  }
+  ok(`PASS · canary caught (${outcomes.length}/${files.length})`)
+  return { kind: 'pass', result, caught: outcomes.length }
+}
+
+/** A canary left applied by a killed run is put back before anything runs. */
+function recoverLeftover(root) {
+  try {
+    const { recovered } = recoverCanary(root)
+    if (recovered) warn(`Reverted canary left applied by an interrupted run: ${recovered}`)
+    return true
+  } catch (err) {
+    if (!(err instanceof CanaryError)) throw err
+    fail(err.message)
+    return false
+  }
+}
+
+const listCanaries = (step) => (step.canaries ?? []).forEach(p => dim(`canary: ${p}`))
 
 // ─── Frozen proof (verify.lock.json) ─────────────────────────────────────────
 
@@ -441,7 +572,7 @@ async function runAcceptChange(plan, root, lock, { YES }) {
  * --final happened to pass once, it's done when the file says so and this
  * still agrees.
  */
-async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
+async function runFinal(plan, root, { DRY, YES, REPEAT = 1, TIMEOUT = null, lock = null }) {
   const raw = fs.readFileSync(plan.file, 'utf8')
   const { steps } = parsePlan(raw)
   const keys = stepKeys(steps)
@@ -487,6 +618,7 @@ async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
     checkable.forEach(s => {
       console.log(`${c.bold}  task:${c.reset} ${s.title}`)
       dim(`$ ${s.verify}`)
+      listCanaries(s)
       const guard = guardStep(lock, keyOf.get(s), s, root)
       if (guard.status === 'suspicious') { dryFail++; reportSuspicious(guard.changes, plan.slug) }
     })
@@ -502,7 +634,7 @@ async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
     console.log()
   }
 
-  let taskPass = 0, taskFail = 0, regressions = 0, suspicious = 0, flaky = 0
+  let taskPass = 0, taskFail = 0, regressions = 0, suspicious = 0, flaky = 0, unscoredSteps = 0, weak = 0
 
   for (const step of checkable) {
     console.log(`${c.bold}  task:${c.reset} ${step.title}`)
@@ -516,15 +648,26 @@ async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
       console.log()
       continue
     }
-    const result = runRepeat(step.verify, root, REPEAT)
-    console.log()
-    reportRepeat(result)
-    if (result.passed) {
+    let proof
+    try {
+      proof = await proveStep(step, root, { REPEAT, TIMEOUT })
+    } catch (err) {
+      if (!(err instanceof CanaryError)) throw err
+      fail(err.message)
+      return 1
+    }
+    if (proof.kind === 'unscored') {
+      taskFail++
+      unscoredSteps++
+    } else if (proof.kind === 'weak') {
+      taskFail++
+      weak++
+    } else if (proof.kind === 'pass') {
       taskPass++
-      ok('PASS')
+      if (!proof.caught) ok('PASS')
     } else {
       taskFail++
-      if (result.flaky) flaky++
+      if (proof.kind === 'flaky') flaky++
       if (step.done) {
         regressions++
         fail('Regression — this step was ticked but its Verify no longer passes.')
@@ -540,10 +683,14 @@ async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
     console.log(`${c.bold}  ${g.key}:${c.reset}`)
     dim(`$ ${g.command}`)
     console.log()
-    const passed = runCommand(g.command, root)
+    const run = await runCommand(g.command, root, TIMEOUT)
+    const passed = run.verdict === 'pass'
+    const unscored = run.verdict === 'unscored'
     console.log()
-    globalResults.push({ key: g.key, command: g.command, passed, knownRed: Boolean(g.knownRed) })
+    globalResults.push({ key: g.key, command: g.command, passed, unscored, knownRed: Boolean(g.knownRed) })
     if (passed) ok('PASS')
+    else if (unscored && g.knownRed) unscoredMark(`UNSCORED — ${run.reason}; known red in the lane, does not fail the verification`)
+    else if (unscored) unscoredMark(`UNSCORED — ${run.reason}`)
     else if (g.knownRed) warn('FAIL — known red in the lane, does not fail the verification')
     else fail('FAIL')
     console.log()
@@ -558,13 +705,17 @@ async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
   const tasksNote = unverifiable.length > 0 ? ` ${c.dim}(${unverifiable.length} unverifiable skipped)${c.reset}` : ''
   console.log(`  ${pad('Tasks')}${taskPass}/${checkable.length} ${taskFail === 0 ? `${c.green}PASS${c.reset}` : `${c.red}FAIL${c.reset}`}${tasksNote}`)
   for (const r of globalResults) {
-    const verdict = r.passed ? `${c.green}PASS${c.reset}` : r.knownRed ? `${c.yellow}KNOWN RED${c.reset}` : `${c.red}FAIL${c.reset}`
+    const verdict = r.passed ? `${c.green}PASS${c.reset}`
+      : r.unscored ? `${c.yellow}UNSCORED${c.reset}`
+      : r.knownRed ? `${c.yellow}KNOWN RED${c.reset}` : `${c.red}FAIL${c.reset}`
     const what = r.key === 'Lane' ? ` ${c.dim}${r.command}${c.reset}` : ''
     console.log(`  ${pad(r.key)}${verdict}${what}`)
   }
   if (regressions > 0) console.log(`  ${pad('Regressions')}${c.red}${regressions}${c.reset}`)
   if (suspicious > 0) console.log(`  ${pad('Suspicious')}${c.red}${suspicious}${c.reset}`)
   if (flaky > 0) console.log(`  ${pad('Flaky')}${c.red}${flaky}${c.reset}`)
+  if (weak > 0) console.log(`  ${pad('Weak')}${c.red}${weak}${c.reset}`)
+  if (unscoredSteps > 0) console.log(`  ${pad('Unscored')}${c.yellow}${unscoredSteps}${c.reset}`)
   console.log()
   console.log(`  Result: ${allPassed ? `${c.green}${c.bold}PASS${c.reset}` : `${c.red}${c.bold}FAIL${c.reset}`}`)
   console.log()
@@ -575,32 +726,36 @@ async function runFinal(plan, root, { DRY, YES, REPEAT = 1, lock = null }) {
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 /**
- * `--repeat N` / `--repeat=N` → { repeat, rest } with the value taken out of
- * the positional arguments; repeat is NaN when the flag is malformed.
+ * `--name N` / `--name=N` → { value, rest } with the value taken out of the
+ * positional arguments; value is `fallback` when the flag is absent and NaN
+ * when it is malformed.
  */
-function takeRepeat(argv) {
+function takeIntFlag(argv, name, fallback) {
   const rest = []
-  let repeat = 1
-  const toCount = (value) => (/^\d+$/.test(value ?? '') ? Number(value) : NaN)
+  let value = fallback
+  const toInt = (v) => (/^\d+$/.test(v ?? '') ? Number(v) : NaN)
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (a.startsWith('--repeat=')) {
-      repeat = toCount(a.slice('--repeat='.length))
-    } else if (a === '--repeat') {
-      const value = argv[i + 1]
-      repeat = toCount(value)
+    if (a.startsWith(`${name}=`)) {
+      value = toInt(a.slice(name.length + 1))
+    } else if (a === name) {
+      const next = argv[i + 1]
+      value = toInt(next)
       // Consume the value even when malformed, so `--repeat x` isn't read as a slug.
-      if (value !== undefined && !value.startsWith('-')) i++
+      if (next !== undefined && !next.startsWith('-')) i++
     } else {
       rest.push(a)
     }
   }
-  return { repeat, rest }
+  return { value, rest }
 }
 
+const inRange = (n, min, max) => Number.isInteger(n) && n >= min && n <= max
+
 export async function runVerify(argv, { root = process.cwd() } = {}) {
-  const { repeat: REPEAT, rest } = takeRepeat(argv)
+  const { value: REPEAT, rest: afterRepeat } = takeIntFlag(argv, '--repeat', 1)
+  const { value: TIMEOUT, rest } = takeIntFlag(afterRepeat, '--timeout', null)
   const flags = new Set(rest.filter(a => a.startsWith('-')))
   const slug  = rest.find(a => !a.startsWith('-'))
 
@@ -613,10 +768,19 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
   const FREEZE  = flags.has('--freeze')
   const ACCEPT  = flags.has('--accept-change')
 
-  if (!Number.isInteger(REPEAT) || REPEAT < 1 || REPEAT > 10) {
+  if (!inRange(REPEAT, 1, 10)) {
     fail('--repeat takes an integer from 1 to 10')
     return 1
   }
+  if (TIMEOUT !== null && !inRange(TIMEOUT, 1, 86400)) {
+    fail('--timeout takes an integer number of seconds from 1 to 86400')
+    return 1
+  }
+
+  const DRY_RUN = rest.includes('--dry-run')
+  if (DRY_RUN) {
+    if (fs.existsSync(path.join(root, MARKER))) warn(`A canary is still applied (${MARKER}); run verify without --dry-run to restore it.`)
+  } else if (!recoverLeftover(root)) return 1
 
   const resolved = resolvePlan(slug, root, {
     recheck: RECHECK, final: FINAL || FREEZE || ACCEPT, preferPlan: PLAN,
@@ -637,7 +801,7 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
   }
 
   if (ACCEPT) return runAcceptChange(plan, root, lock, { YES })
-  if (FINAL) return runFinal(plan, root, { DRY, YES, REPEAT, lock })
+  if (FINAL) return runFinal(plan, root, { DRY, YES, REPEAT, TIMEOUT, lock })
 
   const raw = fs.readFileSync(plan.file, 'utf8')
   let { lines, steps, statusLine } = parsePlan(raw)
@@ -694,7 +858,7 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
       break
     }
 
-    if (DRY) { console.log(); ran++; continue }
+    if (DRY) { listCanaries(step); console.log(); ran++; continue }
 
     if (!YES) {
       const go = await confirm('Run it?')
@@ -702,12 +866,23 @@ export async function runVerify(argv, { root = process.cwd() } = {}) {
     }
 
     console.log()
-    const result = runRepeat(step.verify, root, REPEAT)
+    let proof
+    try {
+      proof = await proveStep(step, root, { REPEAT, TIMEOUT })
+    } catch (err) {
+      if (!(err instanceof CanaryError)) throw err
+      fail(err.message)
+      return 1
+    }
     ran++
-    console.log()
-    reportRepeat(result)
 
-    if (!result.passed) {
+    if (proof.kind === 'unscored' || proof.kind === 'weak') {
+      failed++
+      console.log()
+      break
+    }
+
+    if (proof.kind !== 'pass') {
       failed++
       if (RECHECK) {
         fail('Regression — this step was ticked but its Verify no longer passes.')
