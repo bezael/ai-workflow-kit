@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [3.4.0] - 2026-12-23
+
 ### Added
 - **verify**: `Canary:` line under a step — patch files that make the implementation known-wrong. After the Verify passes, each canary is applied, the Verify re-run and the files restored byte for byte; a proof that still passes is **WEAK** and is not ticked. Canaries are locked by `--freeze`, run once under `--repeat`, are listed by `--dry-run`, and a run killed with one applied is restored by the next `verify` (marker in `.ak/canary-applied.json`, backups in `.ak/canary-backup/`).
 - **verify**: **UNSCORED** results — a proof that could not produce a verdict (spawn error, exit 126/127/9009, `cmd.exe` exit 1 with an unresolvable first word, or killed by `--timeout`) is never PASS or FAIL, never ticked, not a regression in `--recheck`, and has its own row in `--final`.
@@ -213,7 +217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Eval framework with Vitest + LLM-based evals via Anthropic SDK
 - Spanish README (`README.es.md`)[1.1.0]: https://github.com/bezael/ai-workflow-kit/compare/...v1.1.0[2.0.0]: https://github.com/bezael/ai-workflow-kit/compare/v1.1.0...v2.0.0
 [2.2.0]: https://github.com/bezael/ai-workflow-kit/compare/v2.1.0...v2.2.0
-[Unreleased]: https://github.com/bezael/ai-workflow-kit/compare/v3.3.0...HEAD
+[Unreleased]: https://github.com/bezael/ai-workflow-kit/compare/v3.4.0...HEAD
+[3.4.0]: https://github.com/bezael/ai-workflow-kit/compare/v3.3.0...v3.4.0
 [3.3.0]: https://github.com/bezael/ai-workflow-kit/compare/v3.2.0...v3.3.0
 [3.2.0]: https://github.com/bezael/ai-workflow-kit/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/bezael/ai-workflow-kit/compare/v3.0.0...v3.1.0
