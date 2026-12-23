@@ -11,6 +11,7 @@
  * A step's contract files come from two places:
  *   · tokens of its Verify command that are existing files inside the repo
  *   · the globs on an optional `Contract tests:` line under the step
+ *   · the patches on an optional `Canary:` line (see verify-canary.js)
  *
  * The lock stores command text and file hashes, never file contents. Hashes
  * are taken after CRLF → LF so a Windows checkout matches a Linux one. A lock
@@ -91,7 +92,8 @@ export function contractFiles(step, root, cache = {}) {
     else ignored.push(token)
   }
 
-  const globs = step.contractTests ?? []
+  // Canary patches are contract files too: weakening a canary weakens the proof.
+  const globs = [...(step.contractTests ?? []), ...(step.canaries ?? [])]
   let all = cache.all ?? null
   for (const glob of globs) {
     const norm = glob.replace(/\\/g, '/')

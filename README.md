@@ -88,6 +88,35 @@ ticked. Without a lock file, `verify` behaves exactly as before.
 `FLAKY (k/N)` or `FAIL (0/N)`; only `N/N` ticks the box. With `--final` it applies
 to the steps, not to the global checks.
 
+### Canary proofs and UNSCORED results
+
+A passing proof is only worth a tick if it would fail against wrong code. A
+step can name a **canary**: a patch that turns the implementation into a
+known-wrong one.
+
+```markdown
+- [ ] TASK-21 — 🟢 **Implement vote toggle**
+      Verify: `npm test -- votes`
+      Canary: `specs/votes/canaries/double-count.patch`
+```
+
+After the Verify passes, `verify` applies the patch, runs the same Verify, and
+puts the files back byte for byte. The proof must fail: `PASS · canary caught
+(1/1)`. If it still passes, the step is **WEAK** and stays unticked. Make a
+canary with `git diff > specs/<slug>/canaries/<name>.patch` on a deliberately
+broken copy of the code, then restore it. Canaries need git, are locked by
+`--freeze` like contract tests, run once even with `--repeat`, and are listed
+by `--dry-run` without being applied. A run killed while a canary is applied
+is put right by the next `verify` before it does anything else; if the files
+changed since, it stops and points to the backups in `.ak/canary-backup/`.
+
+A proof that could not produce a verdict is **UNSCORED**, never PASS or FAIL:
+the command was not found or not executable (exit 127 / 126, or on `cmd.exe`
+exit 1 with a first word that is neither a built-in nor on the PATH), the shell
+could not start it, or `--timeout <seconds>` (1–86400) killed it — with its
+whole process tree. UNSCORED is never ticked, exits 1, is not counted as a
+regression in `--recheck`, and has its own row in the `--final` summary.
+
 ### Running an SDD feature
 
 The same engine drives Spec-Driven Development. When a spec tool (such as
@@ -170,7 +199,7 @@ ai-workflow-kit/
 ├── .out-of-scope/                  # Features declined on design grounds, with reasoning
 ├── bin/
 │   ├── cli.js                      # The npx installer + `verify` / `risk` dispatch
-│   ├── plan-verify.js              # The verify engine — plan.md + tasks.md, --recheck, --final, --freeze, --repeat
+│   ├── plan-verify.js              # The verify engine — plan.md + tasks.md, --recheck, --final, --freeze, --repeat, --timeout, Canary:
 │   └── risk.js                     # The churn / fix-history risk signal behind `risk`
 ├── src/
 │   └── skills/                     # Hand-written skill sources — the three distributions are generated from here

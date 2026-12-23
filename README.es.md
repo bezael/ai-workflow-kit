@@ -89,6 +89,36 @@ escribe una tarea 🔴) se congelan cuando se marca su paso. Sin fichero de lock
 `PASS (N/N)`, `FLAKY (k/N)` o `FAIL (0/N)`; solo `N/N` marca la casilla. Con
 `--final` se aplica a los pasos, no a los checks globales.
 
+### Pruebas con canary y resultados UNSCORED
+
+Una prueba que pasa solo vale una casilla si fallaría con código incorrecto.
+Un paso puede nombrar un **canary**: un parche que convierte la implementación
+en una incorrecta conocida.
+
+```markdown
+- [ ] TASK-21 — 🟢 **Implementar voto**
+      Verify: `npm test -- votes`
+      Canary: `specs/votes/canaries/double-count.patch`
+```
+
+Cuando el Verify pasa, `verify` aplica el parche, ejecuta el mismo Verify y
+deja los ficheros como estaban, byte a byte. La prueba tiene que fallar:
+`PASS · canary caught (1/1)`. Si sigue pasando, el paso es **WEAK** y no se
+marca. Un canary se crea con `git diff > specs/<slug>/canaries/<nombre>.patch`
+sobre una copia del código rota a propósito, y luego se restaura. Los canaries
+necesitan git, `--freeze` los congela como los contract tests, se ejecutan una
+vez aunque haya `--repeat`, y `--dry-run` los lista sin aplicarlos. Si una
+ejecución muere con un canary aplicado, el siguiente `verify` lo arregla antes
+de hacer nada; si los ficheros cambiaron entretanto, se para y señala las
+copias de `.ak/canary-backup/`.
+
+Una prueba que no pudo dar veredicto es **UNSCORED**, nunca PASS ni FAIL: el
+comando no existe o no es ejecutable (exit 127 / 126, o en `cmd.exe` exit 1
+cuando la primera palabra no es un comando interno ni está en el PATH), la
+shell no pudo arrancarlo, o `--timeout <segundos>` (1–86400) lo mató, con todo
+su árbol de procesos. UNSCORED nunca marca la casilla, sale con 1, no cuenta
+como regresión en `--recheck` y tiene su propia fila en el resumen de `--final`.
+
 ### Ejecutar una feature SDD
 
 El mismo motor sirve para Spec-Driven Development. Cuando una herramienta de
@@ -173,7 +203,7 @@ ai-workflow-kit/
 ├── .out-of-scope/                  # Features declinadas por diseño, con el razonamiento
 ├── bin/
 │   ├── cli.js                      # El instalador npx + dispatch de `verify` / `risk`
-│   ├── plan-verify.js              # El motor verify — plan.md + tasks.md, --recheck, --final, --freeze, --repeat
+│   ├── plan-verify.js              # El motor verify — plan.md + tasks.md, --recheck, --final, --freeze, --repeat, --timeout, Canary:
 │   └── risk.js                     # La señal de riesgo churn / fix-history detrás de `risk`
 ├── src/
 │   └── skills/                     # Fuentes de skills escritas a mano — las tres distribuciones se generan desde aquí

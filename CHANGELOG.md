@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **verify**: `Canary:` line under a step — patch files that make the implementation known-wrong. After the Verify passes, each canary is applied, the Verify re-run and the files restored byte for byte; a proof that still passes is **WEAK** and is not ticked. Canaries are locked by `--freeze`, run once under `--repeat`, are listed by `--dry-run`, and a run killed with one applied is restored by the next `verify` (marker in `.ak/canary-applied.json`, backups in `.ak/canary-backup/`).
+- **verify**: **UNSCORED** results — a proof that could not produce a verdict (spawn error, exit 126/127/9009, `cmd.exe` exit 1 with an unresolvable first word, or killed by `--timeout`) is never PASS or FAIL, never ticked, not a regression in `--recheck`, and has its own row in `--final`.
+- **verify**: `--timeout <seconds>` (1–86400) caps each proof and canary run and kills its whole process tree.
+
+### Changed
+- **verify**: a step whose Verify command is not found is reported as UNSCORED instead of FAIL (still exit 1, still unticked).
+
 ---
 
 ## [3.3.0] - 2026-10-21

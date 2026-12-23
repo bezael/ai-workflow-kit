@@ -105,7 +105,10 @@ the one that produces something checkable.
 
    Right after approval, `npx ai-workflow-kit verify <slug> --freeze` locks each
    step's Verify command and the test files it names: from then on a step whose
-   proof was edited is reported SUSPICIOUS instead of ticked.
+   proof was edited is reported SUSPICIOUS instead of ticked. For a step whose
+   criterion has an obvious wrong answer, add a `Canary:` line naming a patch
+   that breaks the implementation that way: a proof that still passes with it
+   applied is reported WEAK instead of ticked.
 
 7. **When every box is ticked**: set `Status: done`, then run the review skill on the changed files before considering the task complete.
 
